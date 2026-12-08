@@ -1,0 +1,412 @@
+---
+title: "Analisis K-Means: Data Tugas Praktikum STA1581"
+lang: id
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## 1. Persiapan
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(cluster)
+library(knitr)
+
+set.seed(42)
+options(OutDec = ",")
+theme_set(theme_minimal(base_size = 12))
+
+data_asli <- read_csv("~/testing_data_tugas_praktikum_STA1581.csv",
+                      show_col_types = FALSE)
+var_x <- paste0("X", 1:11)
+```
+
+Data punya **`r nrow(data_asli)` baris** dan **`r ncol(data_asli)` kolom**: `ID` dan `X1` sampai `X11`.
+Kolom `ID` hanya nomor baris, jadi tidak dipakai untuk clustering.
+
+## 2. EDA Singkat
+
+### 2.1 Cek data kosong
+
+```{r}
+#| label: cek-na
+jumlah_na <- sum(is.na(data_asli))
+jumlah_duplikat <- sum(duplicated(data_asli$ID))
+```
+
+Jumlah data kosong (NA): **`r jumlah_na`**. Jumlah ID ganda: **`r jumlah_duplikat`**.
+Jadi data sudah bersih dan bisa langsung dipakai.
+
+### 2.2 Ringkasan statistik
+
+```{r}
+#| label: ringkasan
+skewness <- function(x) mean((x - mean(x))^3) / sd(x)^3
+
+ringkasan <- data_asli |>
+  select(all_of(var_x)) |>
+  pivot_longer(everything(), names_to = "variabel", values_to = "nilai") |>
+  mutate(variabel = factor(variabel, levels = var_x)) |>
+  group_by(variabel) |>
+  summarise(
+    min      = min(nilai),
+    median   = median(nilai),
+    rata2    = mean(nilai),
+    max      = max(nilai),
+    skewness = skewness(nilai),
+    persen_nol = mean(nilai == 0) * 100
+  )
+
+kable(ringkasan, digits = 2,
+      col.names = c("Variabel", "Min", "Median", "Rata-rata", "Max",
+                    "Skewness", "% nilai 0"))
+```
+
+Hal penting dari tabel:
+
+- Semua nilai **tidak negatif** (minimal 0).
+- `X4`, `X5`, dan `X7` ada di antara 0 dan 1. Ini kemungkinan **proporsi**.
+- `X1`, `X2`, `X3`, `X6`, `X8`, dan `X9` sangat **miring ke kanan** (skewness > 2).
+  Rata-ratanya jauh lebih besar dari median. Ada beberapa nilai yang sangat besar.
+- `X8` dan `X9` bernilai 0 pada sekitar sepertiga baris.
+
+### 2.3 Distribusi tiap variabel
+
+```{r}
+#| label: histogram-asli
+#| fig-width: 10
+#| fig-height: 7
+data_asli |>
+  select(all_of(var_x)) |>
+  pivot_longer(everything(), names_to = "variabel", values_to = "nilai") |>
+  mutate(variabel = factor(variabel, levels = var_x)) |>
+  ggplot(aes(nilai)) +
+  geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
+  facet_wrap(~ variabel, scales = "free") +
+  labs(title = "Histogram data asli", x = NULL, y = "Jumlah")
+```
+
+Banyak variabel punya ekor panjang di kanan. K-means memakai jarak Euclid,
+jadi nilai yang sangat besar bisa "menarik" pusat cluster. Karena itu kita perlu transformasi.
+
+### 2.4 Korelasi antar variabel
+
+```{r}
+#| label: korelasi
+#| fig-width: 7
+#| fig-height: 6
+korelasi <- cor(data_asli[var_x], method = "spearman")
+
+as_tibble(korelasi, rownames = "v1") |>
+  pivot_longer(-v1, names_to = "v2", values_to = "r") |>
+  mutate(v1 = factor(v1, levels = var_x), v2 = factor(v2, levels = rev(var_x))) |>
+  ggplot(aes(v1, v2, fill = r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", r)), size = 3) +
+  scale_fill_gradient2(low = "#b2182b", mid = "white", high = "#2166ac",
+                       limits = c(-1, 1)) +
+  labs(title = "Korelasi Spearman", x = NULL, y = NULL, fill = "r")
+```
+
+Korelasi Spearman dipakai karena data miring. Kelompok variabel yang saling berkorelasi
+akan punya pengaruh lebih besar dalam jarak k-means.
+
+## 3. Preprocessing: log1p dan Scaling
+
+Langkah:
+
+1. **log1p** (`log(1 + x)`) untuk variabel dengan skewness > 2: `X1`, `X2`, `X3`, `X6`, `X8`, `X9`.
+   Kita pakai `log1p`, bukan `log`, karena ada nilai 0 (`log(0)` tidak bisa dihitung).
+2. `X4`, `X5`, `X7` (proporsi 0–1) dan `X10`, `X11` (skewness < 2) **tidak** di-log.
+3. **Scaling** (z-score) untuk semua `X1`–`X11`, supaya tiap variabel punya rata-rata 0 dan simpangan baku 1.
+   Tanpa scaling, variabel dengan angka besar (misalnya `X2`) akan mendominasi jarak.
+
+```{r}
+#| label: preprocessing
+var_log <- ringkasan |>
+  filter(skewness > 2) |>
+  pull(variabel) |>
+  as.character()
+
+data_log <- data_asli |>
+  select(all_of(var_x)) |>
+  mutate(across(all_of(var_log), log1p))
+
+data_scaled <- scale(data_log)
+
+stopifnot(all(is.finite(data_scaled)))
+```
+
+Variabel yang di-log1p: **`r paste(var_log, collapse = ", ")`**.
+
+```{r}
+#| label: histogram-transformasi
+#| fig-width: 10
+#| fig-height: 7
+as_tibble(data_scaled) |>
+  pivot_longer(everything(), names_to = "variabel", values_to = "nilai") |>
+  mutate(variabel = factor(variabel, levels = var_x)) |>
+  ggplot(aes(nilai)) +
+  geom_histogram(bins = 40, fill = "darkorange", colour = "white") +
+  facet_wrap(~ variabel, scales = "free") +
+  labs(title = "Histogram setelah log1p dan scaling", x = "z-score", y = "Jumlah")
+```
+
+Setelah transformasi, ekor panjang jauh berkurang. Untuk `X8` dan `X9`, masih ada
+"tumpukan" di sisi kiri. Ini adalah baris dengan nilai 0.
+
+## 4. Memilih Jumlah Cluster (k)
+
+Kita coba k = 2 sampai 10. Untuk tiap k, kita hitung:
+
+- **WSS** (*within-cluster sum of squares*): untuk metode **elbow**. Makin kecil makin rapat.
+- **Rata-rata silhouette**: nilainya dari −1 sampai 1. Makin besar makin baik.
+
+```{r}
+#| label: pilih-k
+jarak <- dist(data_scaled)   # dihitung sekali, dipakai untuk semua k
+
+hasil_k <- map_dfr(2:10, function(k) {
+  set.seed(42)
+  km  <- kmeans(data_scaled, centers = k, nstart = 25, iter.max = 100)
+  sil <- silhouette(km$cluster, jarak)
+  tibble(k = k, wss = km$tot.withinss, silhouette = mean(sil[, "sil_width"]))
+})
+
+k_terbaik <- hasil_k$k[which.max(hasil_k$silhouette)]
+
+kable(hasil_k, digits = c(0, 1, 4),
+      col.names = c("k", "WSS", "Rata-rata silhouette"))
+```
+
+```{r}
+#| label: plot-elbow-silhouette
+#| fig-width: 10
+#| fig-height: 4
+p_elbow <- ggplot(hasil_k, aes(k, wss)) +
+  geom_line(colour = "steelblue") +
+  geom_point(size = 2.5, colour = "steelblue") +
+  scale_x_continuous(breaks = 2:10) +
+  labs(title = "Metode Elbow", x = "k", y = "WSS")
+
+p_sil <- ggplot(hasil_k, aes(k, silhouette)) +
+  geom_line(colour = "darkorange") +
+  geom_point(size = 2.5, colour = "darkorange") +
+  geom_point(data = filter(hasil_k, k == k_terbaik), size = 5, shape = 21,
+             colour = "red", stroke = 1.2) +
+  scale_x_continuous(breaks = 2:10) +
+  labs(title = "Rata-rata Silhouette", x = "k", y = "Silhouette")
+
+p_elbow
+p_sil
+```
+
+**Cara membaca:**
+
+- **Elbow:** WSS selalu turun kalau k naik. Kita cari "siku", yaitu titik di mana penurunan mulai melambat.
+  Di sini penurunan cukup halus, jadi siku tidak terlalu jelas.
+- **Silhouette:** nilai tertinggi ada di **k = `r k_terbaik`**
+  (silhouette = `r round(max(hasil_k$silhouette), 3)`).
+
+Karena elbow tidak tegas, kita pakai **silhouette tertinggi** sebagai dasar.
+Jadi kita pilih **k = `r k_terbaik`**.
+
+## 5. Model K-Means Akhir
+
+```{r}
+#| label: model-akhir
+set.seed(42)
+options(OutDec = ",")
+km_final <- kmeans(data_scaled, centers = k_terbaik, nstart = 25, iter.max = 100)
+
+# beri nomor cluster dari yang paling besar ke yang paling kecil
+urutan <- order(km_final$size, decreasing = TRUE)
+label_baru <- match(km_final$cluster, urutan)
+
+data_hasil <- data_asli |>
+  mutate(cluster = factor(label_baru))
+
+sil_final <- silhouette(km_final$cluster, jarak)
+
+data_hasil |>
+  count(cluster, name = "jumlah") |>
+  mutate(persen = jumlah / sum(jumlah) * 100) |>
+  left_join(
+    tibble(cluster = factor(label_baru), sil = sil_final[, "sil_width"]) |>
+      group_by(cluster) |>
+      summarise(silhouette = mean(sil)),
+    by = "cluster"
+  ) |>
+  kable(digits = c(0, 0, 1, 3),
+        col.names = c("Cluster", "Jumlah", "%", "Rata-rata silhouette"))
+```
+
+### 5.1 Plot silhouette per baris
+
+```{r}
+#| label: plot-silhouette-final
+#| fig-width: 8
+#| fig-height: 4
+tibble(cluster = factor(label_baru), sil = sil_final[, "sil_width"]) |>
+  arrange(cluster, desc(sil)) |>
+  mutate(urut = row_number()) |>
+  ggplot(aes(urut, sil, fill = cluster)) +
+  geom_col(width = 1) +
+  geom_hline(yintercept = mean(sil_final[, "sil_width"]), linetype = "dashed") +
+  labs(title = paste0("Silhouette tiap baris (k = ", k_terbaik, ")"),
+       x = "Baris (diurutkan)", y = "Silhouette", fill = "Cluster")
+```
+
+Baris dengan silhouette negatif kemungkinan lebih cocok masuk cluster lain.
+Persentase baris dengan silhouette negatif:
+**`r round(mean(sil_final[, "sil_width"] < 0) * 100, 1)`%**.
+
+### 5.2 Visualisasi dengan PCA
+
+PCA hanya dipakai untuk **menggambar** data 11 dimensi ke 2 dimensi. Clustering tetap memakai 11 variabel.
+
+```{r}
+#| label: pca
+#| fig-width: 8
+#| fig-height: 6
+pca <- prcomp(data_scaled)
+var_pca <- summary(pca)$importance[2, 1:2] * 100
+
+as_tibble(pca$x[, 1:2]) |>
+  mutate(cluster = data_hasil$cluster) |>
+  ggplot(aes(PC1, PC2, colour = cluster)) +
+  geom_point(alpha = 0.4, size = 1) +
+  labs(title = "Cluster pada ruang PCA",
+       x = sprintf("PC1 (%.1f%%)", var_pca[1]),
+       y = sprintf("PC2 (%.1f%%)", var_pca[2]),
+       colour = "Cluster")
+```
+
+## 6. Profil Tiap Cluster
+
+### 6.1 Median nilai asli
+
+Kita pakai **median**, karena data miring dan rata-rata mudah terpengaruh nilai ekstrem.
+
+```{r}
+#| label: profil-median
+profil_median <- data_hasil |>
+  group_by(cluster) |>
+  summarise(n = n(),
+            persen_X8_X9_nol = mean(X8 == 0 & X9 == 0) * 100,
+            across(all_of(var_x), median))
+
+profil_semua <- data_hasil |>
+  summarise(n = n(),
+            persen_X8_X9_nol = mean(X8 == 0 & X9 == 0) * 100,
+            across(all_of(var_x), median)) |>
+  mutate(cluster = "Semua")
+
+bind_rows(mutate(profil_median, cluster = as.character(cluster)), profil_semua) |>
+  kable(digits = 2,
+        col.names = c("Cluster", "n", "% X8=X9=0", var_x))
+```
+
+### 6.2 Rata-rata nilai asli
+
+```{r}
+#| label: profil-mean
+data_hasil |>
+  group_by(cluster) |>
+  summarise(across(all_of(var_x), mean)) |>
+  kable(digits = 2, col.names = c("Cluster", var_x))
+```
+
+### 6.3 Heatmap pusat cluster (skala z)
+
+Warna biru berarti **di atas rata-rata** semua data. Merah berarti **di bawah rata-rata**.
+
+```{r}
+#| label: heatmap-pusat
+#| fig-width: 9
+#| fig-height: 3.5
+pusat <- as_tibble(km_final$centers) |>
+  mutate(cluster = factor(match(seq_len(k_terbaik), urutan))) |>
+  pivot_longer(-cluster, names_to = "variabel", values_to = "z") |>
+  mutate(variabel = factor(variabel, levels = var_x))
+
+ggplot(pusat, aes(variabel, fct_rev(cluster), fill = z)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", z)), size = 3.5) +
+  scale_fill_gradient2(low = "#b2182b", mid = "white", high = "#2166ac") +
+  labs(title = "Pusat cluster (setelah log1p dan scaling)",
+       x = NULL, y = "Cluster", fill = "z")
+```
+
+## 7. Interpretasi Tiap Cluster
+
+```{r}
+#| label: angka-interpretasi
+n_cl   <- table(data_hasil$cluster)
+pct_cl <- round(prop.table(n_cl) * 100, 1)
+med    <- profil_median |> mutate(cluster = as.character(cluster))
+m      <- function(cl, v) format(round(med[[v]][med$cluster == cl], 2), big.mark = ".",
+                                 decimal.mark = ",", nsmall = 0)
+nol    <- function(cl) round(med$persen_X8_X9_nol[med$cluster == cl], 1)
+```
+
+Catatan: arti asli dari `X1`–`X11` tidak diberikan. Jadi interpretasi di bawah memakai
+nama variabel saja. Kalau arti variabel sudah diketahui, label cluster bisa diganti dengan nama yang lebih jelas.
+
+### Cluster 1: "Nilai utama tinggi, X8/X9 hampir nol"
+
+- Jumlah: **`r n_cl[1]` baris (`r pct_cl[1]`%)**. Ini cluster yang paling besar.
+- `X1`, `X2`, `X3`, `X6`, `X10`, dan `X11` **di atas rata-rata**.
+  Contoh: median `X1` = `r m("1", "X1")`, median `X2` = `r m("1", "X2")`.
+- Proporsi `X5` dan `X7` juga **tinggi** (median `X7` = `r m("1", "X7")`).
+- `X8` dan `X9` **sangat rendah**. Sekitar **`r nol("1")`%** baris di cluster ini punya `X8 = 0` dan `X9 = 0`.
+- Silhouette cluster ini lebih tinggi. Artinya anggota cluster ini cukup mirip satu sama lain.
+
+**Ringkasnya:** kelompok ini "besar" pada variabel utama, tetapi hampir tidak punya aktivitas di `X8` dan `X9`.
+
+### Cluster 2: "Nilai utama rendah, X8/X9 tinggi"
+
+- Jumlah: **`r n_cl[2]` baris (`r pct_cl[2]`%)**.
+- `X1`, `X2`, `X3`, `X6`, `X10`, dan `X11` **di bawah rata-rata**.
+  Contoh: median `X1` = `r m("2", "X1")`, median `X2` = `r m("2", "X2")`.
+- Proporsi `X5` dan `X7` **lebih rendah** (median `X7` = `r m("2", "X7")`).
+- `X8` dan `X9` **tinggi**: median `X8` = `r m("2", "X8")`, median `X9` = `r m("2", "X9")`.
+  Hanya sekitar **`r nol("2")`%** baris yang punya `X8 = X9 = 0`.
+- Silhouette cluster ini lebih rendah. Artinya batas cluster ini kurang tajam,
+  dan sebagian anggotanya dekat dengan Cluster 1.
+
+**Ringkasnya:** kelompok ini "kecil" pada variabel utama, tetapi aktif di `X8` dan `X9`.
+
+### Perbedaan utama
+
+| Aspek | Cluster 1 | Cluster 2 |
+|---|---|---|
+| `X1`, `X2`, `X3`, `X6` | Tinggi | Rendah |
+| `X10`, `X11` | Tinggi | Rendah |
+| `X5`, `X7` (proporsi) | Tinggi | Lebih rendah |
+| `X4` (proporsi) | Hampir sama | Hampir sama |
+| `X8`, `X9` | Hampir nol | Tinggi |
+
+Jadi pemisah terbesar adalah **pola berlawanan** antara kelompok `X1`/`X2`/`X3`
+dan kelompok `X8`/`X9`. `X4` hampir tidak membedakan cluster.
+
+## 8. Kesimpulan dan Batasan
+
+- K-means dengan log1p dan scaling memberi **`r k_terbaik` cluster** sebagai pilihan terbaik
+  (silhouette = `r round(max(hasil_k$silhouette), 3)`).
+- Nilai silhouette sekitar 0,25 berarti **struktur cluster lemah**. Cluster-nya ada,
+  tetapi batasnya tidak tajam. Ini juga terlihat di plot PCA: dua cluster saling menempel.
+- k = 3 punya silhouette yang hampir sama
+  (`r round(hasil_k$silhouette[hasil_k$k == 3], 3)`). Jadi k = 3 juga bisa dicoba
+  kalau butuh kelompok yang lebih rinci.
+- Banyak nilai 0 di `X8` dan `X9` ikut membentuk cluster. Ini bisa jadi pola nyata,
+  tetapi perlu dicek dengan arti asli variabel.
+- Hasil memakai `set.seed(42)` dan `nstart = 25`, jadi hasilnya bisa diulang.
